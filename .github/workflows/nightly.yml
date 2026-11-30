@@ -1,0 +1,43 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# SCHEDULED TRIGGER  ≈  ADO "schedules:" / classic scheduled release trigger
+#
+# Schedules support a time zone, so this runs at 06:30 Perth time on weekdays.
+# GitHub disables schedules in public repos after 60 days with no repo activity.
+# ─────────────────────────────────────────────────────────────────────────────
+name: Nightly health report
+
+on:
+  schedule:
+    - cron: "30 6 * * 1-5"
+      timezone: "Australia/Perth"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  deployments: read
+
+jobs:
+  report:
+    name: Environment health report
+    runs-on: ubuntu-latest
+    steps:
+      - name: Latest deployment per environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "### 🌙 Nightly report — $(TZ=Australia/Perth date '+%a %d %b %Y %H:%M AWST')"
+            echo "| Environment | Last deployed | State |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for env in dev qa uat prod; do
+            row=$(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=$env&per_page=1" \
+                    -q '.[0] | [.created_at, .statuses_url] | @tsv' 2>/dev/null || true)
+            if [ -z "$row" ]; then
+              echo "| $env | never | – |" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            created=$(cut -f1 <<<"$row"); statuses=$(cut -f2 <<<"$row")
+            state=$(gh api "${statuses#https://api.github.com/}?per_page=1" -q '.[0].state' 2>/dev/null || echo unknown)
+            echo "| $env | $created | $state |" >> "$GITHUB_STEP_SUMMARY"
+          done

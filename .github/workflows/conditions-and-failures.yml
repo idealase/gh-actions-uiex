@@ -1,0 +1,91 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# CONDITIONS & FAILURE HANDLING  ≈  ADO condition: succeeded() / failed() /
+# always() / canceled(), continueOnError, timeoutInMinutes, "Rerun failed jobs"
+#
+# Run it with different "break" choices and compare the graphs.
+# ─────────────────────────────────────────────────────────────────────────────
+name: Conditions & failure handling
+
+run-name: "Conditions · break=${{ inputs.break }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      break:
+        description: Which job should fail?
+        type: choice
+        options: [nothing, tests, deploy]
+        default: tests
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Building…" && sleep 3
+
+      - name: Optional step that fails but doesn't fail the job (continue-on-error)
+        continue-on-error: true      # ≈ ADO continueOnError: true ("succeeded with issues")
+        run: |
+          echo "::warning::This step failed, but continue-on-error keeps the job green"
+          exit 1
+
+  tests:
+    name: Tests
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 2               # ≈ timeoutInMinutes
+    steps:
+      - run: |
+          echo "Running tests…"; sleep 3
+          if [ "${{ inputs.break }}" = "tests" ]; then
+            echo "::error file=tests/test_status_page.py,line=14,title=Assertion failed::expected 1.2.3, got 1.2.4 (deliberate)"
+            exit 1
+          fi
+          echo "All passed"
+
+  deploy:
+    name: Deploy
+    needs: tests                     # default condition = success() of needs
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "Deploying…"; sleep 3
+          [ "${{ inputs.break }}" != "deploy" ] || { echo "::error title=Deploy failed::Simulated outage"; exit 1; }
+
+  rollback:
+    name: Rollback (if anything failed)
+    needs: [tests, deploy]
+    if: failure()                    # ≈ condition: failed()
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "🔁 Rolling back to last known good" && sleep 2
+
+  on-cancel:
+    name: Notify (if cancelled)
+    needs: [tests, deploy]
+    if: cancelled()                  # ≈ condition: canceled()  — hit Cancel during Build to see it
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Run was cancelled by a human"
+
+  cleanup:
+    name: Cleanup (always)
+    needs: [build, tests, deploy, rollback]
+    if: always()                     # ≈ condition: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report every upstream result
+        run: |
+          {
+            echo "| Job | Result |"
+            echo "|---|---|"
+            echo "| build | ${{ needs.build.result }} |"
+            echo "| tests | ${{ needs.tests.result }} |"
+            echo "| deploy | ${{ needs.deploy.result }} |"
+            echo "| rollback | ${{ needs.rollback.result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Tip: use 'Re-run failed jobs' on this run — passed jobs are kept, like ADO 'Rerun failed jobs'."

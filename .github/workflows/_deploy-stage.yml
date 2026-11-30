@@ -1,0 +1,194 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# DEPLOY STAGE TEMPLATE  ≈  one "stage" of an Azure DevOps release pipeline
+#
+#   ┌──────────────────────┐   ┌────────────────────────┐   ┌──────────────────┐
+#   │ Pre-deployment gates │──▶│ Deploy  (environment)  │──▶│ Smoke tests ×N   │
+#   │ (polling checks)     │   │ ⏸ approval happens here │   │ (matrix)         │
+#   └──────────────────────┘   └────────────────────────┘   └──────────────────┘
+#
+# The approval/wait-timer/branch rules are NOT in this file. They live on the
+# environment (Settings → Environments), exactly like ADO approvals & checks
+# live on the environment or stage rather than in the YAML.
+# ─────────────────────────────────────────────────────────────────────────────
+name: Deploy stage (template)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub environment to deploy to (dev / qa / uat / prod)
+        type: string
+        required: true
+      version:
+        description: Version label. Leave empty to read it from the drop.
+        type: string
+        default: ""
+      source-run-id:
+        description: Take the drop from another run (redeploy). Empty = this run.
+        type: string
+        default: ""
+      gate-checks:
+        description: How many polling attempts the simulated monitoring gate needs before it goes green
+        type: number
+        default: 1
+      require-change-window:
+        description: Run the change-window gate (warns outside Perth business hours)
+        type: boolean
+        default: false
+      smoke-suites:
+        description: JSON array of smoke-test suites to fan out over
+        type: string
+        default: '["api"]'
+    outputs:
+      url:
+        description: Deployment URL
+        value: ${{ jobs.deploy.outputs.url }}
+      version:
+        description: Version that was deployed
+        value: ${{ jobs.deploy.outputs.version }}
+
+permissions:
+  contents: read
+  actions: read     # needed to pull a drop from a different run when redeploying
+
+jobs:
+  # ── ADO: "Gates" (pre-deployment conditions that poll something until healthy)
+  gates:
+    name: Pre-deployment gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: "Gate: monitoring alerts (polls until zero active alerts)"
+        run: |
+          needed=${{ inputs.gate-checks }}
+          for attempt in $(seq 1 "$needed"); do
+            alerts=$(( needed - attempt ))
+            echo "::group::Attempt $attempt/$needed — querying alerts for ${{ inputs.environment }}"
+            echo "Active alerts: $alerts"
+            echo "::endgroup::"
+            if [ "$alerts" -eq 0 ]; then
+              echo "✅ Gate passed on attempt $attempt"
+              exit 0
+            fi
+            echo "⏳ Not healthy yet, re-evaluating in 5s (ADO: 'time between re-evaluation of gates')"
+            sleep 5
+          done
+
+      - name: "Gate: change window"
+        if: inputs.require-change-window
+        run: |
+          hour=$(TZ=Australia/Perth date +%H)
+          dow=$(TZ=Australia/Perth date +%u)
+          echo "Perth time: $(TZ=Australia/Perth date '+%a %H:%M')"
+          if [ "$dow" -le 5 ] && [ "$hour" -ge 8 ] && [ "$hour" -lt 17 ]; then
+            echo "✅ Inside business-hours change window"
+          else
+            # A real gate would 'exit 1' here. We warn instead so the demo never blocks.
+            echo "::warning title=Outside change window::Deploying to ${{ inputs.environment }} outside Mon–Fri 08:00–17:00 AWST"
+          fi
+
+      - name: "Gate: open incidents"
+        run: |
+          echo "Querying incident tracker for P1/P2 against ${{ inputs.environment }}…"
+          sleep 2
+          echo "0 open incidents ✅"
+
+  # ── ADO: the deployment job. Referencing an environment is what triggers
+  #    approvals, wait timers and branch restrictions configured on it.
+  deploy:
+    name: Deploy → ${{ inputs.environment }}
+    needs: gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ steps.deploy.outputs.url }}
+    concurrency:
+      # ≈ ADO "Exclusive lock" check: one deployment per environment at a time
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    outputs:
+      url: ${{ steps.deploy.outputs.url }}
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/actions
+
+      - name: Download drop (this run)
+        if: inputs.source-run-id == ''
+        uses: actions/download-artifact@v8
+        with:
+          name: drop
+          path: drop
+
+      - name: Download drop (from run ${{ inputs.source-run-id }})
+        if: inputs.source-run-id != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: drop
+          path: drop
+          run-id: ${{ inputs.source-run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Resolve version
+        id: ver
+        run: |
+          v="${{ inputs.version }}"
+          [ -n "$v" ] || v=$(cat drop/version.txt)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Deploying v$v"
+
+      - name: Show environment-scoped variables & secrets (≈ ADO variable groups)
+        env:
+          DEMO_API_KEY: ${{ secrets.DEMO_API_KEY }}
+        run: |
+          echo "PRODUCT_NAME  (repo variable)        = ${{ vars.PRODUCT_NAME || '(not set)' }}"
+          echo "DEPLOY_REGION (environment variable) = ${{ vars.DEPLOY_REGION || '(not set)' }}"
+          echo "INSTANCE_COUNT(environment variable) = ${{ vars.INSTANCE_COUNT || '(not set)' }}"
+          if [ -n "$DEMO_API_KEY" ]; then
+            echo "DEMO_API_KEY  (environment secret)   = $DEMO_API_KEY   ← masked automatically in logs"
+          else
+            echo "DEMO_API_KEY  (environment secret)   = (not set for this environment)"
+          fi
+
+      - name: Deploy (task group / composite action)
+        id: deploy
+        uses: ./.github/actions/fake-deploy
+        with:
+          environment: ${{ inputs.environment }}
+          version: ${{ steps.ver.outputs.version }}
+          region: ${{ vars.DEPLOY_REGION || 'australiaeast' }}
+          instances: ${{ vars.INSTANCE_COUNT || '1' }}
+
+      - name: Stage summary
+        run: |
+          {
+            echo "### 🚀 ${{ inputs.environment }} ← v${{ steps.ver.outputs.version }}"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Region | ${{ vars.DEPLOY_REGION || 'australiaeast' }} |"
+            echo "| Instances | ${{ vars.INSTANCE_COUNT || '1' }} |"
+            echo "| Triggered by | @${{ github.actor }} |"
+            echo "| Deployment history | ${{ steps.deploy.outputs.url }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ── ADO: post-deployment checks. A matrix fans one job definition out into
+  #    parallel jobs (≈ "multi-configuration" / parallel jobs in ADO).
+  smoke:
+    name: Smoke · ${{ matrix.suite }}
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(inputs.smoke-suites) }}
+    steps:
+      - name: Run ${{ matrix.suite }} smoke tests against ${{ inputs.environment }}
+        run: |
+          for t in 1 2 3; do
+            echo "✔ ${{ matrix.suite }}-check-$t passed"
+            sleep 1
+          done
+          echo "::notice title=Smoke ${{ matrix.suite }}::3/3 checks passed on ${{ inputs.environment }}"

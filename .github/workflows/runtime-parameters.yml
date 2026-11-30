@@ -1,0 +1,87 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# RUNTIME PARAMETERS  ≈  ADO "parameters" / "variables settable at queue time"
+#
+# Actions tab → this workflow → "Run workflow" opens a form built from the
+# inputs below. Every input type GitHub supports is used here.
+# ─────────────────────────────────────────────────────────────────────────────
+name: Runtime parameters (queue-time form)
+
+run-name: "Params · ${{ inputs.target }} · ${{ inputs.log_level }}${{ inputs.dry_run && ' · dry run' || '' }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Target environment (type environment → dropdown of this repo's environments)
+        type: environment
+        required: true
+      release_label:
+        description: Free text (type string)
+        type: string
+        default: hotfix-123
+      log_level:
+        description: Pick one (type choice)
+        type: choice
+        options: [info, debug, trace]
+        default: info
+      instance_count:
+        description: A number (type number)
+        type: number
+        default: 2
+      dry_run:
+        description: Tick box (type boolean)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  show:
+    name: Echo parameters
+    runs-on: ubuntu-latest
+    steps:
+      - name: Print inputs
+        env:
+          RELEASE_LABEL: ${{ inputs.release_label }}   # free text → env var, not inline (script-injection hygiene)
+        run: |
+          echo "target         = ${{ inputs.target }}"
+          echo "release_label  = $RELEASE_LABEL"
+          echo "log_level      = ${{ inputs.log_level }}"
+          echo "instance_count = ${{ inputs.instance_count }}"
+          echo "dry_run        = ${{ inputs.dry_run }}"
+
+      - name: Mask a runtime value (≈ ADO 'issecret=true')
+        run: |
+          token="tok-$RANDOM-$RANDOM"
+          echo "::add-mask::$token"
+          echo "Generated token: $token   ← shows as *** in the log"
+
+      - name: Verbose output
+        if: inputs.log_level != 'info'
+        run: |
+          echo "::debug::Only visible when step debug logging is on (re-run with 'Enable debug logging')"
+          echo "Extra ${{ inputs.log_level }} detail…"
+
+      - name: Summary table
+        env:
+          RELEASE_LABEL: ${{ inputs.release_label }}
+        run: |
+          {
+            echo "### 🎛️ Queue-time parameters"
+            echo "| Name | Type | Value |"
+            echo "|---|---|---|"
+            echo "| target | environment | \`${{ inputs.target }}\` |"
+            echo "| release_label | string | \`$RELEASE_LABEL\` |"
+            echo "| log_level | choice | \`${{ inputs.log_level }}\` |"
+            echo "| instance_count | number | \`${{ inputs.instance_count }}\` |"
+            echo "| dry_run | boolean | \`${{ inputs.dry_run }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  do-it:
+    name: Pretend to act on ${{ inputs.target }}
+    needs: show
+    if: ${{ !inputs.dry_run }}     # ≈ ADO condition: eq(parameters.dryRun, false)
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Would scale ${{ inputs.target }} to ${{ inputs.instance_count }} instances"

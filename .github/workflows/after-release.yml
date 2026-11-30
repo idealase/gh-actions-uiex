@@ -1,0 +1,41 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# PIPELINE COMPLETION TRIGGER  ≈  ADO "resources: pipelines" trigger / classic
+# release "continuous deployment trigger" on another pipeline finishing.
+#
+# Note: workflow_run triggers only fire from the workflow file on the default
+# branch, and they show up as their own separate run.
+# ─────────────────────────────────────────────────────────────────────────────
+name: After release (triggered by another pipeline)
+
+on:
+  workflow_run:
+    workflows: ["Release Pipeline"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  react:
+    name: React to Release ${{ github.event.workflow_run.run_number }} (${{ github.event.workflow_run.conclusion }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report upstream run
+        run: |
+          {
+            echo "### 🔗 Triggered by another workflow"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Upstream | [${{ github.event.workflow_run.name }} #${{ github.event.workflow_run.run_number }}](${{ github.event.workflow_run.html_url }}) |"
+            echo "| Conclusion | \`${{ github.event.workflow_run.conclusion }}\` |"
+            echo "| Branch | \`${{ github.event.workflow_run.head_branch }}\` |"
+            echo "| Commit | \`${{ github.event.workflow_run.head_sha }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: On success, e.g. notify Teams / update a CMDB
+        if: github.event.workflow_run.conclusion == 'success'
+        run: echo "📣 Would post to a Teams channel here"
+
+      - name: On failure, e.g. raise an incident
+        if: github.event.workflow_run.conclusion == 'failure'
+        run: echo "::warning title=Upstream failed::Release ${{ github.event.workflow_run.run_number }} failed. Would raise an incident here"

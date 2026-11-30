@@ -1,0 +1,8 @@
+# Dependabot opens PRs when the actions used in these workflows get new versions.
+# Each PR runs "CI (build validation)", which is a handy way to see PR checks in action.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

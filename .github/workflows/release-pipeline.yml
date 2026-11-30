@@ -1,0 +1,170 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# RELEASE PIPELINE  ≈  an Azure DevOps multi-stage release
+#
+#                         ┌──▶ Stage 3a · QA  ──┐
+#   Build ──▶ Dev ────────┤                     ├──▶ Production ──▶ Release summary
+#                         └──▶ Stage 3b · UAT ──┘
+#                               (approval)            (approval + wait timer)
+#
+# Each "stage" is a call to a reusable workflow, so on the run page every stage
+# is a box you can expand to see its jobs; inside each job are steps (≈ tasks).
+#
+#   ADO                         GitHub Actions
+#   ───────────────────────     ────────────────────────────────────────────
+#   Pipeline / Release          Workflow / Workflow run
+#   Stage                       Job that calls a reusable workflow
+#   Job                         Job
+#   Task                        Step
+#   Task group                  Composite action  (.github/actions/fake-deploy)
+#   Stage template              Reusable workflow (_build.yml, _deploy-stage.yml)
+#   Approvals & checks          Environment protection rules
+#   dependsOn                   needs
+#   condition                   if
+#   Release name format         run-name
+# ─────────────────────────────────────────────────────────────────────────────
+name: Release Pipeline
+
+run-name: >-
+  Release ${{ github.run_number }} ·
+  ${{ github.event_name == 'workflow_dispatch' && inputs.release_note || github.event.head_commit.message }}
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch:
+    inputs:
+      release_note:
+        description: Release note / reason (shows in the run name)
+        type: string
+        default: Manual release
+      deploy_to_prod:
+        description: Continue to Production after QA + UAT?
+        type: boolean
+        default: true
+
+# ≈ ADO exclusive lock / "only one release at a time". A newer run waits here;
+# if a third arrives, the waiting one is replaced (latest wins).
+concurrency:
+  group: release-pipeline-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    name: "Stage 1 · Build"
+    uses: ./.github/workflows/_build.yml
+
+  dev:
+    name: "Stage 2 · Dev"
+    needs: build
+    uses: ./.github/workflows/_deploy-stage.yml
+    with:
+      environment: dev
+      version: ${{ needs.build.outputs.version }}
+      gate-checks: 1
+      smoke-suites: '["api"]'
+    secrets: inherit
+
+  qa:
+    name: "Stage 3a · QA"
+    needs: [build, dev]
+    uses: ./.github/workflows/_deploy-stage.yml
+    with:
+      environment: qa
+      version: ${{ needs.build.outputs.version }}
+      gate-checks: 2
+      smoke-suites: '["api", "ui"]'
+    secrets: inherit
+
+  uat:
+    name: "Stage 3b · UAT"
+    needs: [build, dev]
+    uses: ./.github/workflows/_deploy-stage.yml
+    with:
+      environment: uat
+      version: ${{ needs.build.outputs.version }}
+      gate-checks: 2
+      smoke-suites: '["api", "ui", "accessibility"]'
+    secrets: inherit
+
+  prod:
+    name: "Stage 4 · Production"
+    needs: [build, qa, uat]
+    # ≈ ADO stage condition. Only main, and only if the manual run didn't opt out.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.deploy_to_prod)
+    uses: ./.github/workflows/_deploy-stage.yml
+    with:
+      environment: prod
+      version: ${{ needs.build.outputs.version }}
+      gate-checks: 3
+      require-change-window: true
+      smoke-suites: '["api", "ui", "payments", "search"]'
+    secrets: inherit
+
+  summary:
+    name: Release summary
+    needs: [build, dev, qa, uat, prod]
+    if: always()            # ≈ ADO condition: always() — runs even if a stage failed or was skipped
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # only this job may create the GitHub Release
+    steps:
+      - name: Write release summary (markdown + mermaid, rendered on the run page)
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          R_BUILD: ${{ needs.build.result }}
+          R_DEV: ${{ needs.dev.result }}
+          R_QA: ${{ needs.qa.result }}
+          R_UAT: ${{ needs.uat.result }}
+          R_PROD: ${{ needs.prod.result }}
+        run: |
+          icon() { case "$1" in success) echo "✅";; failure) echo "❌";; cancelled) echo "🚫";; skipped) echo "⏭️";; *) echo "❔";; esac; }
+          cls()  { case "$1" in success) echo "ok";; failure) echo "bad";; *) echo "idle";; esac; }
+          {
+            echo "## Release ${{ github.run_number }} — v${VERSION:-n/a}"
+            echo
+            echo '```mermaid'
+            echo 'flowchart LR'
+            echo "  B[\"Build $(icon "$R_BUILD")\"]:::$(cls "$R_BUILD") --> D[\"Dev $(icon "$R_DEV")\"]:::$(cls "$R_DEV")"
+            echo "  D --> Q[\"QA $(icon "$R_QA")\"]:::$(cls "$R_QA")"
+            echo "  D --> U[\"UAT $(icon "$R_UAT")\"]:::$(cls "$R_UAT")"
+            echo "  Q --> P[\"Prod $(icon "$R_PROD")\"]:::$(cls "$R_PROD")"
+            echo "  U --> P"
+            echo '  classDef ok fill:#dafbe1,stroke:#1a7f37'
+            echo '  classDef bad fill:#ffebe9,stroke:#cf222e'
+            echo '  classDef idle fill:#f6f8fa,stroke:#8c959f'
+            echo '```'
+            echo
+            echo "| Stage | Result | Link |"
+            echo "|---|---|---|"
+            echo "| Build | $(icon "$R_BUILD") $R_BUILD | |"
+            echo "| Dev | $(icon "$R_DEV") $R_DEV | ${{ needs.dev.outputs.url }} |"
+            echo "| QA | $(icon "$R_QA") $R_QA | ${{ needs.qa.outputs.url }} |"
+            echo "| UAT | $(icon "$R_UAT") $R_UAT | ${{ needs.uat.outputs.url }} |"
+            echo "| Prod | $(icon "$R_PROD") $R_PROD | ${{ needs.prod.outputs.url }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download drop
+        if: needs.prod.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: drop
+          path: drop
+
+      - name: Create GitHub Release (only after a successful prod deploy)
+        if: needs.prod.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          (cd drop && zip -qr "../contoso-widgets-$VERSION.zip" .)
+          gh release create "v$VERSION" "contoso-widgets-$VERSION.zip" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Contoso Widgets v$VERSION" \
+            --generate-notes
+          echo "🏁 Published release v$VERSION" >> "$GITHUB_STEP_SUMMARY"

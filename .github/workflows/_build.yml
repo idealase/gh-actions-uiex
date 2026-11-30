@@ -1,0 +1,125 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# BUILD STAGE TEMPLATE  ≈  an Azure DevOps "stage template" / build pipeline
+#
+# A reusable workflow (on: workflow_call). When another workflow calls it, the
+# run graph shows ONE box for the caller that expands into the jobs below —
+# that's GitHub's version of the Stage → Job nesting you get in ADO.
+#
+# Used by: release-pipeline.yml (Stage 1) and ci.yml (PR build validation).
+# ─────────────────────────────────────────────────────────────────────────────
+name: Build stage (template)
+
+on:
+  workflow_call:
+    inputs:
+      python-versions:
+        description: JSON array of Python versions for the test matrix
+        type: string
+        default: '["3.11", "3.12", "3.13"]'
+    outputs:
+      version:
+        description: The version number stamped on this build
+        value: ${{ jobs.version.outputs.version }}
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Compute version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Stamp version (major.minor from VERSION file, patch = run number)
+        id: v
+        run: |
+          base=$(tr -d '[:space:]' < VERSION)
+          version="${base}.${{ github.run_number }}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "### 🏷️ Version \`$version\`" >> "$GITHUB_STEP_SUMMARY"
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Compile check
+        run: python3 -m py_compile src/*.py tests/*.py && echo "::notice title=Lint::All Python files compile"
+      - name: Find TODOs (raises file/line annotations)
+        run: |
+          # Annotations attach to a file + line and appear on the run summary
+          # page AND inline on the "Files changed" tab of a pull request.
+          grep -n "TODO" src/*.py | while IFS=: read -r file line text; do
+            echo "::warning file=$file,line=$line,title=TODO left in code::$(echo "$text" | sed 's/^ *# *//')"
+          done
+          echo "Done (TODOs are warnings, not failures)"
+
+  test:
+    name: Test (py${{ matrix.python }} · ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false          # ADO equivalent: let all matrix legs finish
+      max-parallel: 4
+      matrix:
+        os: [ubuntu-latest]
+        python: ${{ fromJSON(inputs.python-versions) }}
+        include:
+          - os: windows-latest  # one extra leg, to show include
+            python: "3.13"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run unit tests
+        run: |
+          python -m unittest discover -s tests -v 2>&1 | tee test-output.txt
+          exit "${PIPESTATUS[0]}"
+      - name: Publish test summary
+        if: always()            # still publish when tests fail
+        run: |
+          ran=$(grep -Eo 'Ran [0-9]+ test' test-output.txt | grep -Eo '[0-9]+' || echo 0)
+          status=$(tail -n 1 test-output.txt)
+          {
+            echo "#### 🧪 py${{ matrix.python }} on ${{ matrix.os }}"
+            echo "| Tests run | Result |"
+            echo "|---|---|"
+            echo "| $ran | \`$status\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-log-py${{ matrix.python }}-${{ matrix.os }}
+          path: test-output.txt
+          retention-days: 7
+
+  package:
+    name: Package drop
+    needs: [version, lint, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build site
+        run: |
+          python3 src/status_page.py --version "${{ needs.version.outputs.version }}" --commit "${GITHUB_SHA::7}" --out dist/site
+          echo "${{ needs.version.outputs.version }}" > dist/version.txt
+      - name: Publish build artifact ("drop")
+        uses: actions/upload-artifact@v7
+        with:
+          name: drop
+          path: dist/
+          retention-days: 30
+      - name: Summary
+        run: |
+          {
+            echo "### 📦 Packaged \`drop\` for v${{ needs.version.outputs.version }}"
+            echo '```'
+            find dist -type f | sort
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

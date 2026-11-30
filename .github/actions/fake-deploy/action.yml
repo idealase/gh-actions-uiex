@@ -1,0 +1,67 @@
+# Composite action  ≈  an Azure DevOps "Task Group".
+# A bundle of steps you call as if it were a single task. Each step still gets
+# its own collapsible log section in the run UI.
+name: Fake deploy
+description: Pretends to deploy the status-page package to an environment (no real infrastructure).
+
+inputs:
+  environment:
+    description: Target environment name (dev / qa / uat / prod)
+    required: true
+  version:
+    description: Version being deployed
+    required: true
+  package-path:
+    description: Folder holding the downloaded build drop
+    default: drop
+  region:
+    description: Region to "deploy" to (comes from an environment variable)
+    default: australiaeast
+  instances:
+    description: How many instances to "roll" (comes from an environment variable)
+    default: "1"
+
+outputs:
+  url:
+    description: The URL of the deployment (shown on the run graph and the Environments page)
+    value: ${{ steps.finish.outputs.url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Validate package
+      shell: bash
+      run: |
+        echo "::group::Package contents"
+        ls -la "${{ inputs.package-path }}" "${{ inputs.package-path }}/site"
+        echo "::endgroup::"
+        test -f "${{ inputs.package-path }}/site/index.html" || { echo "::error title=Bad package::index.html missing from drop"; exit 1; }
+        echo "✅ Package looks good"
+
+    - name: Replace tokens (like the ADO 'Replace Tokens' task)
+      shell: bash
+      run: |
+        mkdir -p staged
+        cp -r "${{ inputs.package-path }}/site/." staged/
+        sed -i.bak "s/#{ENVIRONMENT}#/${{ inputs.environment }}/g" staged/index.html && rm -f staged/index.html.bak
+        grep -c "${{ inputs.environment }}" staged/index.html >/dev/null
+        echo "Replaced #{ENVIRONMENT}# → ${{ inputs.environment }}"
+
+    - name: Roll instances
+      shell: bash
+      run: |
+        for i in $(seq 1 "${{ inputs.instances }}"); do
+          echo "::group::Instance $i of ${{ inputs.instances }} (${{ inputs.region }})"
+          echo "Draining traffic…";        sleep 2
+          echo "Copying v${{ inputs.version }}…"; sleep 2
+          echo "Health probe: 200 OK";     sleep 1
+          echo "::endgroup::"
+        done
+
+    - name: Finish
+      id: finish
+      shell: bash
+      run: |
+        url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/deployments/${{ inputs.environment }}"
+        echo "url=$url" >> "$GITHUB_OUTPUT"
+        echo "::notice title=Deployed ${{ inputs.environment }}::v${{ inputs.version }} is live on ${{ inputs.instances }} instance(s) in ${{ inputs.region }}"

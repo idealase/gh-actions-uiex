@@ -1,0 +1,58 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# REDEPLOY A STAGE  ≈  clicking "Redeploy" on one stage of an old ADO release
+#
+# Reuses the SAME stage template as the release pipeline, but takes the build
+# drop from an earlier successful Release Pipeline run instead of rebuilding.
+# Environment approvals still apply.
+# ─────────────────────────────────────────────────────────────────────────────
+name: Redeploy a stage
+
+run-name: "Redeploy · ${{ inputs.environment }} · ${{ inputs.source_run_id || 'latest good build' }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Stage to redeploy
+        type: choice
+        options: [dev, qa, uat, prod]
+      source_run_id:
+        description: Release Pipeline run ID to take the drop from (blank = latest successful)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  resolve:
+    name: Find build drop
+    runs-on: ubuntu-latest
+    outputs:
+      run_id: ${{ steps.find.outputs.run_id }}
+    steps:
+      - name: Look up run
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id="${{ inputs.source_run_id }}"
+          if [ -z "$id" ]; then
+            id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow release-pipeline.yml \
+                   --status success --limit 1 --json databaseId -q '.[0].databaseId')
+          fi
+          [ -n "$id" ] || { echo "::error title=No build found::Run the Release Pipeline successfully at least once first"; exit 1; }
+          echo "run_id=$id" >> "$GITHUB_OUTPUT"
+          echo "Using drop from ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/$id" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  redeploy:
+    name: "Redeploy · ${{ inputs.environment }}"
+    needs: resolve
+    uses: ./.github/workflows/_deploy-stage.yml
+    with:
+      environment: ${{ inputs.environment }}
+      source-run-id: ${{ needs.resolve.outputs.run_id }}
+      require-change-window: ${{ inputs.environment == 'prod' }}
+      smoke-suites: '["api"]'
+    secrets: inherit

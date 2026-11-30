@@ -1,0 +1,48 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# CI / BUILD VALIDATION  ≈  ADO branch policy "build validation" on pull requests
+#
+# Open a PR and this shows up in the PR's Checks section. Make it a *required*
+# check under Settings → Rules → Rulesets to get the ADO "build must pass
+# before merge" behaviour. Lint warnings show inline on the PR's Files tab.
+# ─────────────────────────────────────────────────────────────────────────────
+name: CI (build validation)
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches-ignore: [main]   # main is covered by the Release Pipeline
+  workflow_dispatch:
+
+# Cancel superseded runs for the same PR/branch (unlike the release pipeline,
+# here we *want* only the latest commit validated).
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    uses: ./.github/workflows/_build.yml
+    with:
+      python-versions: '["3.12", "3.13"]'   # lighter matrix than the release build
+
+  pr-comment-preview:
+    name: PR info
+    if: github.event_name == 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summarise what this PR would release
+        env:
+          HEAD_REF: ${{ github.head_ref }}   # branch names are user-controlled: pass via env, never inline
+        run: |
+          {
+            echo "### 🔎 PR #${{ github.event.pull_request.number }} validation"
+            echo "- Source: \`$HEAD_REF\` → \`${{ github.base_ref }}\`"
+            echo "- Would build version: \`${{ needs.build.outputs.version }}\`"
+            echo "- Merging will trigger the **Release Pipeline** on main."
+          } >> "$GITHUB_STEP_SUMMARY"
