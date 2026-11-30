@@ -31,7 +31,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Stamp version (major.minor from VERSION file, patch = run number)
         id: v
         run: |
@@ -44,7 +44,7 @@ jobs:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Compile check
         run: python3 -m py_compile src/*.py tests/*.py && echo "::notice title=Lint::All Python files compile"
       - name: Find TODOs (raises file/line annotations)
@@ -72,7 +72,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
@@ -104,7 +104,7 @@ jobs:
     needs: [version, lint, test]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Build site
         run: |
           python3 src/status_page.py --version "${{ needs.version.outputs.version }}" --commit "${GITHUB_SHA::7}" --out dist/site
